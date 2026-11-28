@@ -16,6 +16,8 @@ banded rows, autofilter, and a document-wide color theme.
 from __future__ import annotations
 
 import logging
+import os
+import time
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
@@ -52,9 +54,10 @@ TOTAL_FILL = PatternFill(start_color="DCE6F1", end_color="DCE6F1", fill_type="so
 NUMBER_FORMAT = "#,##0.00"
 
 # Fixed dropdown choices for the "Owner CPM / BA" column.
-OWNER_OPTIONS = ["Racha Chebbour", "Med Hacene Riadh", "Kenza Ghidouche", "Salima Saidi"]
+OWNER_OPTIONS = ["Sabrina Lacete", "Med Hacene Riadh", "Kenza Ghidouche", "Salima Saidi"]
 
 # Fixed dropdown choices for the "Status" column.
+SERVICE_FAIT_OPTIONS = ["Oui", "Non"]
 STATUS_OPTIONS = ["Transmis pour la DA", "Basculer vers le PO", "Faire le GR", "GR Done", "Déposer la facture"]
 
 
@@ -216,11 +219,11 @@ def _facture_to_rows(fac: Facture) -> list[tuple]:
     """
     if fac.lignes:
         return [
-            (fac.societe, fac.demandeur, fac.numero, fac.date, ligne.designation, ligne.montant_ht, "", "", "")
+            (fac.societe, fac.demandeur, fac.numero, fac.date, ligne.designation, ligne.montant_ht, "", "", "", "")
             for ligne in fac.lignes
         ]
     # Invoice with no parsed line items: still show one row so it isn't lost
-    return [(fac.societe, fac.demandeur, fac.numero, fac.date, "", fac.sous_total_ht, "", "", "")]
+    return [(fac.societe, fac.demandeur, fac.numero, fac.date, "", fac.sous_total_ht, "", "", "", "")]
 
 
 def _fill_factures_sheet(
@@ -230,15 +233,16 @@ def _fill_factures_sheet(
         ws,
         title,
         f"Dossier source : {source_folder}  |  Factures : {invoice_count}  |  Lignes : {len(rows)}",
-        span_cols=9,
+        span_cols=10,
     )
     headers = [
         "Fournisseur", "Demandeur", "Numéro facture", "Date de facture", "Description", "Montant HT",
-        "Owner CPM / BA", "Affectation", "Status",
+        "Owner CPM / BA", "Nom du projet / Affectation", "Status", "Service Fait",
     ]
     _write_header(ws, headers, row=header_row)
     _add_dropdown(ws, OWNER_OPTIONS, column_index=7, first_row=header_row + 1, title="Owner CPM / BA")
     _add_dropdown(ws, STATUS_OPTIONS, column_index=9, first_row=header_row + 1, title="Status")
+    _add_dropdown(ws, SERVICE_FAIT_OPTIONS, column_index=10, first_row=header_row + 1, title="Service Fait")
     r = header_row + 1
     for row_vals in rows:
         for c_idx, val in enumerate(row_vals, start=1):
@@ -271,6 +275,7 @@ def _fill_factures_sheet(
             6: 16,
             7: max(len(o) for o in OWNER_OPTIONS) + 2,
             9: max(len(o) for o in STATUS_OPTIONS) + 2,
+            10: 14,
         },
         column_max_overrides={5: 110},
     )
@@ -280,7 +285,7 @@ def _fill_factures_sheet(
     # once sheet protection was turned on.
     if last_data_row >= header_row + 1:
         _protect_extracted_columns(
-            ws, locked_columns=[1, 2, 3, 4, 5, 6], editable_columns=[7, 8, 9],
+            ws, locked_columns=[1, 2, 3, 4, 5, 6], editable_columns=[7, 8, 9, 10],
             first_row=header_row + 1, last_row=last_data_row,
         )
         _make_columns_readonly(ws, columns=[1, 2, 3, 4, 5, 6], first_row=header_row + 1, last_row=last_data_row)
@@ -368,7 +373,7 @@ def _load_existing_factures_sheet(output_path: Path) -> tuple[list[tuple], set[s
             first_cell = ws.cell(row=r, column=1).value
             if first_cell is None or first_cell == "TOTAL":
                 continue
-            row_vals = tuple(ws.cell(row=r, column=c).value for c in range(1, 10))
+            row_vals = tuple(ws.cell(row=r, column=c).value for c in range(1, 11))
             row_vals = tuple(
                 ("" if (i >= 6 and v is None) else v) for i, v in enumerate(row_vals)
             )
@@ -382,9 +387,36 @@ def _load_existing_factures_sheet(output_path: Path) -> tuple[list[tuple], set[s
     return rows, numeros
 
 
-def _safe_save(wb: Workbook, output_path: Path) -> None:
+def _needs_layout_upgrade(output_path: Path) -> bool:
+    """
+    True if the existing workbook was written by an older version of the app
+    (legacy single "Factures" sheet, or missing the current last column
+    "Service Fait" or the renamed "Nom du projet / Affectation" header), so
+    it gets rewritten once into the current layout even when no new invoice
+    arrived. Existing rows and manual entries are preserved by the rewrite.
+    """
     try:
-        wb.save(str(output_path))
+        wb = load_workbook(str(output_path), read_only=True)
+    except Exception:
+        return False
+    for ws in wb.worksheets:
+        if ws.title in _GENERIC_SHEETS:
+            continue
+        if ws.title == "Factures":
+            return True
+        for row in ws.iter_rows(min_row=1, max_row=15, values_only=True):
+            if row and row[0] == "Fournisseur":
+                return not (len(row) >= 10 and row[7] == "Nom du projet / Affectation" and row[9] == "Service Fait")
+    return False
+
+
+def _safe_save(wb: Workbook, output_path: Path) -> None:
+    tmp_path = output_path.with_name(output_path.stem + ".saving.tmp")
+    try:
+        # Write to a temp file then swap it in: the real file is never left
+        # half-written (e.g. if the PC powers off or OneDrive syncs mid-save).
+        wb.save(str(tmp_path))
+        os.replace(str(tmp_path), str(output_path))
     except PermissionError as exc:
         raise PermissionError(
             f"Cannot write '{output_path.name}' — it looks like the file is currently open "
@@ -436,9 +468,29 @@ def write_workbook(
     # folder every few minutes; rewriting an unchanged workbook each time
     # would overwrite what the user is typing in Excel (unsaved edits,
     # OneDrive sync conflicts) and make their entries "disappear".
-    if output_path.exists() and not new_rows and not removed and not generic_results:
+    if output_path.exists() and not new_rows and not removed and not generic_results \
+            and not _needs_layout_upgrade(output_path):
         logger.info("No new or cancelled invoice - %s left untouched.", output_path.name)
         return output_path
+
+    # Never write while someone is working in the file: Excel creates a
+    # "~$invoice_summary.xlsx" owner file while it is open, and a very recent
+    # modification means the user just saved. In both cases postpone — the
+    # service re-scans every 5 minutes, so the new invoices are added as soon
+    # as the file is closed, and the user's edits are never overwritten.
+    lock_file = output_path.parent / ("~$" + output_path.name)
+    if output_path.exists():
+        busy = lock_file.exists()
+        try:
+            recent = (time.time() - output_path.stat().st_mtime) < 60
+        except OSError:
+            recent = False
+        if busy or recent:
+            logger.info(
+                "%s is open/being edited (%s) - %d new row(s) postponed to the next scan.",
+                output_path.name, "Excel lock file" if busy else "just modified", len(new_rows) + removed,
+            )
+            return output_path
 
     all_rows = existing_rows + new_rows
     invoice_count = len(existing_numeros | {f.numero for f in new_factures if f.numero})
