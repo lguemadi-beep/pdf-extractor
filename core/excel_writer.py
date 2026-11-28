@@ -409,6 +409,7 @@ def write_workbook(
     # the file (if any) and only append rows for genuinely new invoice numbers.
     existing_rows, existing_numeros = _load_existing_factures_sheet(output_path)
 
+    removed = 0
     if cancelled_numeros:
         removed = sum(1 for row in existing_rows if str(row[2]) in cancelled_numeros)
         existing_rows = [row for row in existing_rows if str(row[2]) not in cancelled_numeros]
@@ -430,6 +431,14 @@ def write_workbook(
     new_rows: list[tuple] = []
     for fac in new_factures:
         new_rows.extend(_facture_to_rows(fac))
+
+    # Nothing to change -> do NOT touch the file. The service re-scans the
+    # folder every few minutes; rewriting an unchanged workbook each time
+    # would overwrite what the user is typing in Excel (unsaved edits,
+    # OneDrive sync conflicts) and make their entries "disappear".
+    if output_path.exists() and not new_rows and not removed and not generic_results:
+        logger.info("No new or cancelled invoice - %s left untouched.", output_path.name)
+        return output_path
 
     all_rows = existing_rows + new_rows
     invoice_count = len(existing_numeros | {f.numero for f in new_factures if f.numero})
