@@ -54,7 +54,7 @@ TOTAL_FILL = PatternFill(start_color="DCE6F1", end_color="DCE6F1", fill_type="so
 NUMBER_FORMAT = "#,##0.00"
 
 # Fixed dropdown choices for the "Owner CPM / BA" column.
-OWNER_OPTIONS = ["Sabrina Lacete", "Med Hacene Riadh", "Kenza Ghidouche", "Salima Saidi"]
+OWNER_OPTIONS = ["Lacette Sabrina", "Med Hacene Riadh", "Kenza Ghidouche", "Salima Saidi"]
 
 # Fixed dropdown choices for the "Status" column.
 SERVICE_FAIT_OPTIONS = ["Oui", "Non"]
@@ -134,6 +134,39 @@ def _protect_extracted_columns(
             ws.cell(row=row, column=col).protection = Protection(locked=True)
         for col in editable_columns:
             ws.cell(row=row, column=col).protection = Protection(locked=False)
+
+
+def _protection_enabled() -> bool:
+    """Sheet protection on/off, from config.json ("protect_sheet", default True)."""
+    try:
+        from .config import load_config
+        cfg = load_config()
+        return True if cfg is None else bool(cfg.protect_sheet)
+    except Exception:
+        return True
+
+
+def _enable_sheet_protection(ws: Worksheet, first_data_row: int, last_row: int = 1000) -> None:
+    """
+    Real protection (no password) of columns A-F against ANY change — typing,
+    the Delete key, paste, cut. Columns G-L stay editable on every row down
+    to `last_row` (not only the rows that already have data), so the Owner /
+    Status / Service Fait dropdowns also work on rows added later. Users can
+    still filter, resize columns/rows and select any cell.
+    """
+    for row in range(first_data_row, last_row + 1):
+        for col in range(1, 7):
+            ws.cell(row=row, column=col).protection = Protection(locked=True)
+        for col in range(7, 13):
+            ws.cell(row=row, column=col).protection = Protection(locked=False)
+    prot = ws.protection
+    prot.sheet = True
+    prot.formatColumns = False   # allowed: resize columns
+    prot.formatRows = False      # allowed: resize rows
+    prot.autoFilter = False      # allowed: use filters
+    prot.sort = False            # allowed (only affects unlocked cells)
+    prot.selectLockedCells = False
+    prot.selectUnlockedCells = False
 
 
 def _write_header(ws: Worksheet, headers: list[str], row: int = 1) -> None:
@@ -219,11 +252,11 @@ def _facture_to_rows(fac: Facture) -> list[tuple]:
     """
     if fac.lignes:
         return [
-            (fac.societe, fac.demandeur, fac.numero, fac.date, ligne.designation, ligne.montant_ht, "", "", "", "")
+            (fac.societe, fac.demandeur, fac.numero, fac.date, ligne.designation, ligne.montant_ht, "", "", "", "", "", "")
             for ligne in fac.lignes
         ]
     # Invoice with no parsed line items: still show one row so it isn't lost
-    return [(fac.societe, fac.demandeur, fac.numero, fac.date, "", fac.sous_total_ht, "", "", "", "")]
+    return [(fac.societe, fac.demandeur, fac.numero, fac.date, "", fac.sous_total_ht, "", "", "", "", "", "")]
 
 
 def _fill_factures_sheet(
@@ -233,11 +266,11 @@ def _fill_factures_sheet(
         ws,
         title,
         f"Dossier source : {source_folder}  |  Factures : {invoice_count}  |  Lignes : {len(rows)}",
-        span_cols=10,
+        span_cols=12,
     )
     headers = [
         "Fournisseur", "Demandeur", "Numéro facture", "Date de facture", "Description", "Montant HT",
-        "Owner CPM / BA", "Nom du projet / Affectation", "Status", "Service Fait",
+        "Owner CPM / BA", "Nom du projet / Affectation", "Status", "Service Fait", "DA", "PO",
     ]
     _write_header(ws, headers, row=header_row)
     _add_dropdown(ws, OWNER_OPTIONS, column_index=7, first_row=header_row + 1, title="Owner CPM / BA")
@@ -276,6 +309,8 @@ def _fill_factures_sheet(
             7: max(len(o) for o in OWNER_OPTIONS) + 2,
             9: max(len(o) for o in STATUS_OPTIONS) + 2,
             10: 14,
+            11: 16,
+            12: 16,
         },
         column_max_overrides={5: 110},
     )
@@ -285,10 +320,12 @@ def _fill_factures_sheet(
     # once sheet protection was turned on.
     if last_data_row >= header_row + 1:
         _protect_extracted_columns(
-            ws, locked_columns=[1, 2, 3, 4, 5, 6], editable_columns=[7, 8, 9, 10],
+            ws, locked_columns=[1, 2, 3, 4, 5, 6], editable_columns=[7, 8, 9, 10, 11, 12],
             first_row=header_row + 1, last_row=last_data_row,
         )
         _make_columns_readonly(ws, columns=[1, 2, 3, 4, 5, 6], first_row=header_row + 1, last_row=last_data_row)
+    if _protection_enabled():
+        _enable_sheet_protection(ws, header_row + 1)
     return ws
 
 
@@ -358,10 +395,11 @@ def _load_existing_factures_sheet(output_path: Path) -> tuple[list[tuple], set[s
 
     rows: list[tuple] = []
     numeros: set[str] = set()
-    seen_keys: set[tuple] = set()
+    seen_keys: set[tuple] = set()  # keys read from PREVIOUS sheets only
     for ws in existing_wb.worksheets:
         if ws.title in _GENERIC_SHEETS:
             continue
+        sheet_keys: set[tuple] = set()
         header_row = None
         for r in range(1, min(ws.max_row, 15) + 1):
             if ws.cell(row=r, column=1).value == "Fournisseur":
@@ -373,17 +411,21 @@ def _load_existing_factures_sheet(output_path: Path) -> tuple[list[tuple], set[s
             first_cell = ws.cell(row=r, column=1).value
             if first_cell is None or first_cell == "TOTAL":
                 continue
-            row_vals = tuple(ws.cell(row=r, column=c).value for c in range(1, 11))
+            row_vals = tuple(ws.cell(row=r, column=c).value for c in range(1, 13))
             row_vals = tuple(
                 ("" if (i >= 6 and v is None) else v) for i, v in enumerate(row_vals)
             )
             key = (str(row_vals[2]), str(row_vals[4]), row_vals[5])
+            # A row already read from ANOTHER sheet is a leftover copy (skip it);
+            # identical lines inside the SAME sheet are legitimate (an invoice can
+            # contain the same line twice) and must all be kept.
             if key in seen_keys:
-                continue  # guard against the same row living in two sheets
-            seen_keys.add(key)
+                continue
+            sheet_keys.add(key)
             rows.append(row_vals)
             if row_vals[2]:
                 numeros.add(str(row_vals[2]))
+        seen_keys |= sheet_keys
     return rows, numeros
 
 
@@ -396,17 +438,21 @@ def _needs_layout_upgrade(output_path: Path) -> bool:
     arrived. Existing rows and manual entries are preserved by the rewrite.
     """
     try:
-        wb = load_workbook(str(output_path), read_only=True)
+        wb = load_workbook(str(output_path))
     except Exception:
         return False
+    want_protection = _protection_enabled()
     for ws in wb.worksheets:
         if ws.title in _GENERIC_SHEETS:
             continue
         if ws.title == "Factures":
             return True
-        for row in ws.iter_rows(min_row=1, max_row=15, values_only=True):
-            if row and row[0] == "Fournisseur":
-                return not (len(row) >= 10 and row[7] == "Nom du projet / Affectation" and row[9] == "Service Fait")
+        for r in range(1, 16):
+            if ws.cell(row=r, column=1).value == "Fournisseur":
+                row = [ws.cell(row=r, column=c).value for c in range(1, 13)]
+                layout_ok = (row[7] == "Nom du projet / Affectation" and row[9] == "Service Fait"
+                             and row[10] == "DA" and row[11] == "PO")
+                return (not layout_ok) or (bool(ws.protection.sheet) != want_protection)
     return False
 
 
@@ -422,6 +468,61 @@ def _safe_save(wb: Workbook, output_path: Path) -> None:
             f"Cannot write '{output_path.name}' — it looks like the file is currently open "
             f"in Excel (or another program). Close it and try again."
         ) from exc
+
+
+def merge_manual_columns(source_path: Path, target_path: Path) -> dict:
+    """
+    Copy the manually edited columns (G..J : Owner CPM / BA, Nom du projet /
+    Affectation, Status, Service Fait) from a COPY of the report
+    (`source_path`, e.g. a file a colleague edited elsewhere) into the live
+    report (`target_path`). Rows are matched by invoice number + description
+    + amount. Only NON-EMPTY values of the copy are applied (a blank in the
+    copy never erases a value already in the live file). The live file is
+    edited in place, so its sheets, dropdowns, formatting and read-only
+    columns are all preserved. Returns counters for display.
+    """
+    stats = {"rows_matched": 0, "cells_updated": 0, "rows_not_found": 0, "rows_in_copy": 0}
+    src_rows, _ = _load_existing_factures_sheet(source_path)
+    stats["rows_in_copy"] = len(src_rows)
+    lookup: dict[tuple, tuple] = {}
+    for row in src_rows:
+        key = (str(row[2]), str(row[4]), row[5])
+        lookup[key] = tuple(row[6:12])
+
+    wb = load_workbook(str(target_path))
+    seen: set[tuple] = set()
+    for ws in wb.worksheets:
+        if ws.title in _GENERIC_SHEETS:
+            continue
+        header_row = None
+        for r in range(1, min(ws.max_row, 15) + 1):
+            if ws.cell(row=r, column=1).value == "Fournisseur":
+                header_row = r
+                break
+        if header_row is None:
+            continue
+        for r in range(header_row + 1, ws.max_row + 1):
+            first = ws.cell(row=r, column=1).value
+            if first is None or first == "TOTAL":
+                continue
+            key = (str(ws.cell(row=r, column=3).value), str(ws.cell(row=r, column=5).value),
+                   ws.cell(row=r, column=6).value)
+            vals = lookup.get(key)
+            if vals is None:
+                continue
+            seen.add(key)
+            stats["rows_matched"] += 1
+            for offset, new_val in enumerate(vals):
+                if new_val in (None, ""):
+                    continue
+                cell = ws.cell(row=r, column=7 + offset)
+                if cell.value != new_val:
+                    cell.value = new_val
+                    stats["cells_updated"] += 1
+    stats["rows_not_found"] = len(set(lookup) - seen)
+    if stats["cells_updated"]:
+        _safe_save(wb, target_path)
+    return stats
 
 
 def write_workbook(
