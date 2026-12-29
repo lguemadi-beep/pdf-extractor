@@ -55,6 +55,11 @@ def main() -> int:
         "--name-filter", default=None,
         help='Only process PDFs whose filename contains this text (case-insensitive). Default: "proforma". Use "" to disable.',
     )
+    parser.add_argument(
+        "--merge-from", default=None, metavar="FICHIER.xlsx",
+        help="Reporte dans le invoice_summary.xlsx du dossier configure les modifications "
+             "(colonnes G a J) faites dans une COPIE du fichier, puis quitte.",
+    )
     parser.add_argument("--watch", "-w", action="store_true", help="Run continuously, watching the folder for new PDFs.")
     args = parser.parse_args()
 
@@ -71,6 +76,7 @@ def main() -> int:
             output_folder=str(Path(args.output).expanduser().resolve()) if args.output else "",
             name_filter=args.name_filter if args.name_filter is not None else "proforma",
             recursive=bool(args.recursive),
+            protect_sheet=saved.protect_sheet if saved else True,
         )
         path = save_config(cfg)
         print(f"Saved configuration to {path}")
@@ -78,6 +84,46 @@ def main() -> int:
         print(f"  Output folder: {cfg.output_folder or '(same as PDF folder)'}")
         print(f"  Name filter:   '{cfg.name_filter}'")
         print("You can now run the service with no arguments, e.g.:  cli.py --watch")
+        return 0
+
+    # ---------------------------------------------------------------- --merge-from
+    if args.merge_from:
+        import shutil
+        from datetime import datetime
+        from core.excel_writer import merge_manual_columns
+        from core.pipeline import LOG_DIR
+
+        copy_path = Path(args.merge_from.strip().strip('"')).expanduser().resolve()
+        base = args.output or (saved.output_folder if saved and saved.output_folder else None) \
+            or args.folder or (saved.pdf_folder if saved else None)
+        if not base:
+            print("ERREUR : dossier non configure. Lancez d'abord --configure.", file=sys.stderr)
+            return 1
+        target = Path(base).expanduser().resolve() / "invoice_summary.xlsx"
+        if not copy_path.is_file():
+            print(f"ERREUR : fichier introuvable : {copy_path}", file=sys.stderr)
+            return 1
+        if not target.is_file():
+            print(f"ERREUR : fichier cible introuvable : {target}", file=sys.stderr)
+            return 1
+        if copy_path == target:
+            print("ERREUR : la copie et le fichier OneDrive sont le meme fichier.", file=sys.stderr)
+            return 1
+        if (target.parent / ("~$" + target.name)).exists():
+            print("ERREUR : fermez d'abord invoice_summary.xlsx dans Excel, puis relancez.", file=sys.stderr)
+            return 1
+        backup_dir = LOG_DIR / "sauvegardes"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup = backup_dir / f"invoice_summary_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+        shutil.copy2(target, backup)
+        stats = merge_manual_columns(copy_path, target)
+        logger.info("Merge from %s into %s: %s", copy_path, target, stats)
+        print(f"Fusion terminee dans : {target}")
+        print(f"  Lignes de la copie       : {stats['rows_in_copy']}")
+        print(f"  Lignes retrouvees        : {stats['rows_matched']}")
+        print(f"  Cellules mises a jour    : {stats['cells_updated']}")
+        print(f"  Lignes de la copie absentes du fichier OneDrive : {stats['rows_not_found']}")
+        print(f"  Sauvegarde de securite   : {backup}")
         return 0
 
     # ------------------------------------------------ Resolve folder/output/etc.
